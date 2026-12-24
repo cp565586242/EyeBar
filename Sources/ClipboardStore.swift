@@ -20,6 +20,8 @@ struct ClipboardItem {
     let thumbnail: NSImage?
     /// 写回剪贴板用的原始数据（按类型保存，保证粘贴结果与原来一致）
     let payload: [(type: NSPasteboard.PasteboardType, data: Data)]
+    /// 按“显示内容”生成的内容标识，用于去重（同一内容从不同应用复制时 payload 类型可能不同）
+    let matchKey: String
 
     var hasPreview: Bool { thumbnail != nil }
 }
@@ -76,12 +78,19 @@ final class ClipboardStore {
     static let maxItems = 9
 
     private(set) var items: [ClipboardItem] = []
+    private var storedFilter: ClipboardCategory = .all
     /// 当前分类（切换后触发 onChange，界面按新分类重新渲染）
-    var filter: ClipboardCategory = .all {
-        didSet {
-            guard filter != oldValue else { return }
+    var filter: ClipboardCategory {
+        get { storedFilter }
+        set {
+            guard storedFilter != newValue else { return }
+            storedFilter = newValue
             onChange?()
         }
+    }
+    /// 静默重置为「全部」：不触发 onChange，由调用方随后自行刷新界面
+    func resetFilterSilently() {
+        storedFilter = .all
     }
     /// 按当前分类过滤后的列表（面板实际显示的条目）
     var visibleItems: [ClipboardItem] {
@@ -154,21 +163,11 @@ final class ClipboardStore {
 
         guard let item = makeItem(from: payload) else { return }
 
-        // 与已有记录完全相同：不新增，只把它挪到最前面并刷新时间
-        if let index = items.firstIndex(where: { Self.samePayload($0.payload, item.payload) }) {
-            var moved = items.remove(at: index)
-            moved = ClipboardItem(
-                kind: moved.kind,
-                title: moved.title,
-                meta: moved.meta,
-                createdAt: item.createdAt,
-                thumbnail: moved.thumbnail,
-                payload: moved.payload
-            )
-            items.insert(moved, at: 0)
-        } else {
-            items.insert(item, at: 0)
+        // 按显示内容去重：列表里已有同样内容就移除旧记录、把这次复制放到最前面，不重复显示
+        if let index = items.firstIndex(where: { $0.matchKey == item.matchKey }) {
+            items.remove(at: index)
         }
+        items.insert(item, at: 0)
 
         if items.count > Self.maxItems {
             items.removeLast(items.count - Self.maxItems)
@@ -179,19 +178,21 @@ final class ClipboardStore {
     private func makeItem(from payload: [(type: NSPasteboard.PasteboardType, data: Data)]) -> ClipboardItem? {
         let types = payload.map { $0.type }
 
-        // 文本
+        // 文本：去掉首尾空白（空格 / 换行 / 制表符），显示、字符数与写回剪贴板的内容都用裁剪后的文本
         if let text = plainText(from: payload, types: types) {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
-            let single = text.replacingOccurrences(of: "\n", with: " ")
+            let single = trimmed.replacingOccurrences(of: "\n", with: " ")
                 .replacingOccurrences(of: "\r", with: " ")
+            let storedPayload = trimmed == text ? payload : Self.trimmedPayload(payload, trimmed: trimmed)
             return ClipboardItem(
                 kind: .text,
                 title: single,
-                meta: "\(text.count) 字符",
+                meta: "\(trimmed.count) 字符",
                 createdAt: Date(),
                 thumbnail: nil,
-                payload: payload
+                payload: storedPayload,
+                matchKey: "text:\(single)"
             )
         }
 
@@ -206,7 +207,8 @@ final class ClipboardStore {
                 meta: "\(size.width) × \(size.height)",
                 createdAt: Date(),
                 thumbnail: Self.downscale(image),
-                payload: payload
+                payload: payload,
+                matchKey: Self.imageMatchKey(of: image, pixelSize: size)
             )
         }
 
@@ -219,7 +221,8 @@ final class ClipboardStore {
                 meta: "文件",
                 createdAt: Date(),
                 thumbnail: nil,
-                payload: payload
+                payload: payload,
+                matchKey: "file:\(url.standardizedFileURL.path)"
             )
         }
 
@@ -231,7 +234,8 @@ final class ClipboardStore {
             meta: name,
             createdAt: Date(),
             thumbnail: nil,
-            payload: payload
+            payload: payload,
+            matchKey: "other:\(Self.payloadMatchKey(payload))"
         )
     }
 
@@ -277,15 +281,121 @@ final class ClipboardStore {
 
     // MARK: - 辅助
 
-    private static func samePayload(
-        _ lhs: [(type: NSPasteboard.PasteboardType, data: Data)],
-        _ rhs: [(type: NSPasteboard.PasteboardType, data: Data)]
-    ) -> Bool {
-        guard lhs.count == rhs.count else { return false }
-        for (a, b) in zip(lhs, rhs) where a.type != b.type || a.data != b.data {
-            return false
+    private static let plainTextTypeNames: Set<String> = [
+        NSPasteboard.PasteboardType.string.rawValue, // public.utf8-plain-text
+        "NSStringPboardType",
+    ]
+    private static let rtfTypeNames: Set<String> = [
+        NSPasteboard.PasteboardType.rtf.rawValue,
+        "NeXT Rich Text Format v1.0 pasteboard type",
+    ]
+    private static let htmlTypeNames: Set<String> = [
+        NSPasteboard.PasteboardType.html.rawValue,
+        "Apple HTML pasteboard type",
+    ]
+    /// 旧式纯文本副本（UTF-16 等），裁剪后直接丢弃，避免写回时被某些应用优先读到未裁剪的文本
+    private static let legacyPlainTextTypeNames: Set<String> = [
+        "public.utf16-external-plain-text",
+        "CorePasteboardFlavorType 0x75743136",
+    ]
+
+    /// 文本去首尾空白后同步裁剪写回用的载荷：纯文本类型换成裁剪后的 UTF-8；
+    /// RTF / HTML 按裁剪后的富文本重新编码（保留其余样式），解析失败则丢弃该类型
+    private static func trimmedPayload(
+        _ payload: [(type: NSPasteboard.PasteboardType, data: Data)],
+        trimmed: String
+    ) -> [(type: NSPasteboard.PasteboardType, data: Data)] {
+        let utf8 = trimmed.data(using: .utf8)
+        let trimmedRTF = trimmedRichData(payload, types: rtfTypeNames, documentType: .rtf)
+        let trimmedHTML = trimmedRichData(payload, types: htmlTypeNames, documentType: .html)
+        var result: [(type: NSPasteboard.PasteboardType, data: Data)] = []
+        for entry in payload {
+            let name = entry.type.rawValue
+            if plainTextTypeNames.contains(name) {
+                if let utf8 { result.append((entry.type, utf8)) }
+            } else if rtfTypeNames.contains(name) {
+                if let trimmedRTF { result.append((entry.type, trimmedRTF)) }
+            } else if htmlTypeNames.contains(name) {
+                if let trimmedHTML { result.append((entry.type, trimmedHTML)) }
+            } else if legacyPlainTextTypeNames.contains(name) {
+                continue
+            } else {
+                result.append(entry)
+            }
         }
-        return true
+        return result
+    }
+
+    /// 解析富文本（RTF / HTML），裁掉首尾空白后按原格式重新编码
+    private static func trimmedRichData(
+        _ payload: [(type: NSPasteboard.PasteboardType, data: Data)],
+        types: Set<String>,
+        documentType: NSAttributedString.DocumentType
+    ) -> Data? {
+        for entry in payload where types.contains(entry.type.rawValue) {
+            guard let attributed = try? NSAttributedString(
+                data: entry.data,
+                options: [.documentType: documentType],
+                documentAttributes: nil
+            ) else { continue }
+            let ns = attributed.string as NSString
+            var start = 0
+            var end = ns.length
+            while start < end, isWhitespace(ns.character(at: start)) { start += 1 }
+            while end > start, isWhitespace(ns.character(at: end - 1)) { end -= 1 }
+            guard end > start else { continue }
+            let sub = attributed.attributedSubstring(from: NSRange(location: start, length: end - start))
+            if let data = try? sub.data(
+                from: NSRange(location: 0, length: sub.length),
+                documentAttributes: [.documentType: documentType]
+            ) {
+                return data
+            }
+        }
+        return nil
+    }
+
+    private static func isWhitespace(_ unit: unichar) -> Bool {
+        guard let scalar = UnicodeScalar(unit) else { return false }
+        return CharacterSet.whitespacesAndNewlines.contains(scalar)
+    }
+
+    /// 图片去重键：按像素内容生成（同一张图以 PNG / TIFF 等不同格式复制也能识别为同一条）
+    private static func imageMatchKey(of image: NSImage, pixelSize: (width: Int, height: Int)) -> String {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return "image:\(pixelSize.width)x\(pixelSize.height):\(image.tiffRepresentation?.hashValue ?? 0)"
+        }
+        let width = cg.width
+        let height = cg.height
+        // 缩到最大边 256 像素再取摘要：既够区分不同图片，又避免对原图大块数据做哈希
+        let maxSide = 256
+        let scale = min(1, CGFloat(maxSide) / CGFloat(max(width, height)))
+        let w = max(1, Int((CGFloat(width) * scale).rounded()))
+        let h = max(1, Int((CGFloat(height) * scale).rounded()))
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        if let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) {
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        let digest = Data(pixels).hashValue
+        return "image:\(width)x\(height):\(w)x\(h):\(digest)"
+    }
+
+    /// 其他类型去重键：类型列表 + 各类型数据摘要
+    private static func payloadMatchKey(
+        _ payload: [(type: NSPasteboard.PasteboardType, data: Data)]
+    ) -> String {
+        payload
+            .map { "\($0.type.rawValue)#\($0.data.count)#\($0.data.hashValue)" }
+            .joined(separator: "|")
     }
 
     private static func pixelSize(of image: NSImage) -> (width: Int, height: Int) {

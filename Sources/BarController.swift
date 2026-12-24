@@ -613,8 +613,11 @@ final class BarController {
 
         // 顶部浮框处于剪贴板模式时，⌥Tab 打开的是剪贴板历史而不是应用列表
         if appSettings.topContent == .clipboard {
+            // 剪贴板为空时不展开面板，也不改动当前分类
+            guard !clipboard.items.isEmpty else { return }
+            // 每次用快捷键打开都从「全部」分类开始，不沿用上次会话切到的分类
+            clipboard.resetFilterSilently()
             let items = clipboard.visibleItems
-            guard !items.isEmpty else { return }
             openSwitcherSession(
                 apps: [],
                 clipboardItems: items,
