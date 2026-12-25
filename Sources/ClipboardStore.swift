@@ -104,11 +104,17 @@ final class ClipboardStore {
     private let pasteboard = NSPasteboard.general
     private var lastChangeCount: Int
     private var timer: Timer?
-    /// 捕获队列：读取剪贴板载荷、解析 HTML/RTF、解码图片等都在后台串行执行，
+    /// I/O 队列：读取剪贴板原始载荷与写回（clearContents + writeObjects）都在这里串行执行，
+    /// 保证后台捕获读取不会插进写回的“已清空还没写入”中间状态，也不会与主线程 write() 竞争；这里只做数据拷贝，不做解析
+    private let ioQueue = DispatchQueue(label: "com.eyebar.clipboard.io", qos: .userInitiated)
+    /// 解析队列：HTML / RTF 导入、图片解码与缩略图等耗时操作在后台串行执行，
     /// 避免大段富文本（NSAttributedString 的 HTML 导入可阻塞主线程数秒）卡住主线程导致快捷键没有响应
-    private let captureQueue = DispatchQueue(label: "com.eyebar.clipboard.capture", qos: .userInitiated)
+    private let parseQueue = DispatchQueue(label: "com.eyebar.clipboard.parse", qos: .userInitiated)
     private var captureInFlight = false
     private var capturePending = false
+    /// 每次 write() 递增：写回前发起、写回后才完成的捕获携带旧 generation，完成时直接丢弃，
+    /// 避免把自身写回当成新复制再次记入历史或覆盖 pending 的捕获
+    private var writeGeneration = 0
 
     /// 单个类型的数据上限，避免超大文件把内存撑爆
     private static let maxPayloadBytes = 64 * 1024 * 1024
@@ -158,29 +164,41 @@ final class ClipboardStore {
         scheduleCapture()
     }
 
-    /// 发起一次后台捕获；同一时间只跑一个，期间又有新变化时标记 pending，当前捕获结束后补跑一次最新的
+    /// 发起一次后台捕获：ioQueue 上读取剪贴板原始载荷，parseQueue 上解析，最后回主线程写入历史；
+    /// 同一时间只跑一个，期间又有新变化时标记 pending，当前捕获结束后补跑一次最新的
     private func scheduleCapture() {
         if captureInFlight {
             capturePending = true
             return
         }
         captureInFlight = true
-        captureQueue.async { [weak self] in
-            let item = autoreleasepool { self?.captureItem() }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.captureInFlight = false
-                if let item { self.insert(item) }
-                if self.capturePending {
-                    self.capturePending = false
-                    self.scheduleCapture()
+        let generation = writeGeneration
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let payload = self.readPayload()
+            self.parseQueue.async { [weak self] in
+                let item = autoreleasepool { () -> ClipboardItem? in
+                    guard let self, let payload else { return nil }
+                    return self.makeItem(from: payload)
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.captureInFlight = false
+                    // 写回前发起的捕获已过期：丢弃结果（write() 已清掉 pending，不会补跑自身写回）
+                    if let item, generation == self.writeGeneration {
+                        self.insert(item)
+                    }
+                    if self.capturePending {
+                        self.capturePending = false
+                        self.scheduleCapture()
+                    }
                 }
             }
         }
     }
 
-    /// 后台线程：读取当前剪贴板第一条的全部载荷并解析成历史条目（不做任何界面/状态修改）
-    private func captureItem() -> ClipboardItem? {
+    /// ioQueue 上读取当前剪贴板第一条的全部载荷（只读原始数据，不做解析）
+    private func readPayload() -> [(type: NSPasteboard.PasteboardType, data: Data)]? {
         guard let first = pasteboard.pasteboardItems?.first else { return nil }
 
         var payload: [(type: NSPasteboard.PasteboardType, data: Data)] = []
@@ -188,9 +206,7 @@ final class ClipboardStore {
             guard let data = first.data(forType: type), data.count <= Self.maxPayloadBytes else { continue }
             payload.append((type: type, data: data))
         }
-        guard !payload.isEmpty else { return nil }
-
-        return makeItem(from: payload)
+        return payload.isEmpty ? nil : payload
     }
 
     /// 主线程：按显示内容去重：列表里已有同样内容就移除旧记录、把这次复制放到最前面，不重复显示
@@ -326,14 +342,21 @@ final class ClipboardStore {
 
     /// 把某条历史写回系统剪贴板；不会因此新增一条历史
     func write(_ item: ClipboardItem) {
-        // 用 NSPasteboardItem + writeObjects 一次性整体写入（会替换原有内容）：
-        // 多类型条目不会出现“已清空但还没写完”的中间状态，后台捕获即使同时读取也只会读到完整内容（旧内容或新内容）
+        // 写回会使此前发起、尚未完成的捕获过期；同时清掉 pending，避免之后重新捕获到这次写回自身
+        writeGeneration += 1
+        capturePending = false
+
         let pbItem = NSPasteboardItem()
         for entry in item.payload {
             pbItem.setData(entry.data, forType: entry.type)
         }
-        pasteboard.writeObjects([pbItem])
-        lastChangeCount = pasteboard.changeCount
+        ioQueue.sync {
+            // 注意 writeObjects 只追加、不会清空已有内容，必须先 clearContents()；
+            // 两步都在 ioQueue 内串行完成，后台捕获读取不会插在中间
+            pasteboard.clearContents()
+            pasteboard.writeObjects([pbItem])
+            lastChangeCount = pasteboard.changeCount
+        }
     }
 
     // MARK: - 辅助

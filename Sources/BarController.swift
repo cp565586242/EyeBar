@@ -302,9 +302,11 @@ final class BarController {
         CommandTabInterceptor.shared.ensureRunning()
     }
 
-    /// 睡眠唤醒后重新注册全局热键并立即检查事件拦截器，避免系统回收后快捷键打不开
+    /// 睡眠唤醒后重新注册全局热键并重新配置 ⌘Tab 拦截器（此前未启动 / 已停止的 tap 也会补启动），
+    /// 随后立即检查 tap 健康状态，避免系统回收或权限变化后快捷键打不开
     private func restoreHotKeysAfterWake() {
         reconfigureHotKeys()
+        reconfigureCommandTabInterceptor()
         lastTapHealthCheck = 0
         checkCommandTabTapHealthIfNeeded()
     }
