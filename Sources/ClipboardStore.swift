@@ -178,6 +178,20 @@ final class ClipboardStore {
     private func makeItem(from payload: [(type: NSPasteboard.PasteboardType, data: Data)]) -> ClipboardItem? {
         let types = payload.map { $0.type }
 
+        // 文件优先：Finder 复制文件时剪贴板同时带 public.file-url 和文件名的纯文本，
+        // 若先按文本识别会被显示成文本，所以先判断是否为文件
+        if let url = fileURL(from: payload) {
+            return ClipboardItem(
+                kind: .file,
+                title: url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent,
+                meta: "文件",
+                createdAt: Date(),
+                thumbnail: nil,
+                payload: payload,
+                matchKey: "file:\(url.standardizedFileURL.path)"
+            )
+        }
+
         // 文本：去掉首尾空白（空格 / 换行 / 制表符），显示、字符数与写回剪贴板的内容都用裁剪后的文本
         if let text = plainText(from: payload, types: types) {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -212,20 +226,6 @@ final class ClipboardStore {
             )
         }
 
-        // 文件
-        if let urlData = payload.first(where: { $0.type == .fileURL })?.data,
-           let url = URL(dataRepresentation: urlData, relativeTo: nil) {
-            return ClipboardItem(
-                kind: .file,
-                title: url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent,
-                meta: "文件",
-                createdAt: Date(),
-                thumbnail: nil,
-                payload: payload,
-                matchKey: "file:\(url.standardizedFileURL.path)"
-            )
-        }
-
         // 其他无法预览的类型
         let name = types.first?.rawValue ?? "未知类型"
         return ClipboardItem(
@@ -237,6 +237,21 @@ final class ClipboardStore {
             payload: payload,
             matchKey: "other:\(Self.payloadMatchKey(payload))"
         )
+    }
+
+    /// 从剪贴板载荷中解析文件 URL：优先 public.file-url；旧式 NSFilenamesPboardType 作为兜底
+    private func fileURL(from payload: [(type: NSPasteboard.PasteboardType, data: Data)]) -> URL? {
+        if let urlData = payload.first(where: { $0.type == .fileURL })?.data,
+           let url = URL(dataRepresentation: urlData, relativeTo: nil),
+           !url.path.isEmpty {
+            return url
+        }
+        if let namesData = payload.first(where: { $0.type.rawValue == "NSFilenamesPboardType" })?.data,
+           let names = try? PropertyListSerialization.propertyList(from: namesData, options: [], format: nil) as? [String],
+           let first = names.first, !first.isEmpty {
+            return URL(fileURLWithPath: first)
+        }
+        return nil
     }
 
     private func plainText(from payload: [(type: NSPasteboard.PasteboardType, data: Data)], types: [NSPasteboard.PasteboardType]) -> String? {

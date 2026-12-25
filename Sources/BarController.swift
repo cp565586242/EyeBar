@@ -987,6 +987,8 @@ final class BarController {
 
         // 剪贴板模式：没有历史也允许展开（显示占位文案），避免复制前完全看不到面板
         if appSettings.topContent == .clipboard {
+            // 每次鼠标移入展开都从「全部」分类开始，不沿用上次展开时切到的分类（与 ⌥Tab 打开一致）
+            clipboard.resetFilterSilently()
             isExpanded = true
             hoveredIndex = nil
             outsideSince = nil
