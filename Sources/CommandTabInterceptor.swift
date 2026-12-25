@@ -52,7 +52,10 @@ final class CommandTabInterceptor {
     /// 启动拦截器；返回是否成功启动（权限不足或系统拒绝时返回 false）
     @discardableResult
     func start() -> Bool {
-        if tap != nil { return true }
+        if tap != nil {
+            ensureRunning()
+            return tap != nil
+        }
         guard Self.isTrusted else {
             dbg("command tab tap: 未获得辅助功能权限，无法接管 ⌘Tab")
             return false
@@ -97,6 +100,22 @@ final class CommandTabInterceptor {
         self.tap = nil
         self.runLoopSource = nil
         dbg("command tab tap: stopped")
+    }
+
+    /// 检查事件拦截是否仍然有效：睡眠 / 锁屏 / 会话切换后 tap 可能被系统停用甚至失效（端口失效后
+    /// 不会再收到任何回调），这里重新启用或重建，避免 ⌘Tab 悄悄失效
+    func ensureRunning() {
+        guard let tap else { return }
+        if !CFMachPortIsValid(tap) {
+            dbg("command tab tap: invalidated, restarting")
+            stop()
+            _ = start()
+            return
+        }
+        if !CGEvent.tapIsEnabled(tap: tap) {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            dbg("command tab tap: re-enabled by health check")
+        }
     }
 
     private static let callback: CGEventTapCallBack = { _, type, event, refcon in

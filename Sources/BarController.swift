@@ -38,6 +38,10 @@ final class BarController {
     private var frameAnimation: FrameAnimation?
     /// 上一次轮询到的鼠标位置（用于判断鼠标是否真的移动过，避免覆盖键盘选择）
     private var lastPolledMouse: NSPoint?
+    /// 上一次检查 ⌘Tab 事件拦截健康状态的时间
+    private var lastTapHealthCheck: CFTimeInterval = 0
+    /// 上一次看到的剪贴板条目版本（区分「捕获到新条目」与「仅切换分类」）
+    private var seenClipboardRevision = -1
 
     /// 切换面板出现的位置
     private enum SwitcherTarget {
@@ -235,6 +239,7 @@ final class BarController {
         workspaceObservers.append(wc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.updateClock()
             self?.screenParametersChanged()
+            self?.restoreHotKeysAfterWake()
         })
     }
 
@@ -285,6 +290,23 @@ final class BarController {
             return
         }
         interceptor.start()
+    }
+
+    /// 每 2 秒检查一次 ⌘Tab 事件拦截是否仍有效：睡眠/锁屏/会话切换后系统可能停用或失效 tap，
+    /// 失效后不会再有任何回调，如果不主动检查，⌘Tab 就再也打不开切换面板
+    private func checkCommandTabTapHealthIfNeeded() {
+        let now = CACurrentMediaTime()
+        guard now - lastTapHealthCheck >= 2 else { return }
+        lastTapHealthCheck = now
+        guard appSettings.takeOverCommandTab, CommandTabInterceptor.shared.isRunning else { return }
+        CommandTabInterceptor.shared.ensureRunning()
+    }
+
+    /// 睡眠唤醒后重新注册全局热键并立即检查事件拦截器，避免系统回收后快捷键打不开
+    private func restoreHotKeysAfterWake() {
+        reconfigureHotKeys()
+        lastTapHealthCheck = 0
+        checkCommandTabTapHealthIfNeeded()
     }
 
     private func commandTabPressed(reverse: Bool) {
@@ -511,6 +533,7 @@ final class BarController {
 
     private func pollMouse() {
         guard isBarVisible else { return }
+        checkCommandTabTapHealthIfNeeded()
         let mouse = NSEvent.mouseLocation
         let mouseMoved = mouse != lastPolledMouse
         lastPolledMouse = mouse
@@ -585,7 +608,8 @@ final class BarController {
 
     private func switcherHotKeyEvent(pressed: Bool) {
         if pressed {
-            if let session = keyboardSession, session.target == .top {
+            // 残留的会话若面板已不在展开状态（异常状态），直接结束并重新打开，避免快捷键看起来没反应
+            if let session = keyboardSession, session.target == .top, isExpanded {
                 if session.isClipboard {
                     // 剪贴板面板：再按 Tab 在顶部分类之间循环切换
                     cycleClipboardCategory()
@@ -613,10 +637,12 @@ final class BarController {
 
         // 顶部浮框处于剪贴板模式时，⌥Tab 打开的是剪贴板历史而不是应用列表
         if appSettings.topContent == .clipboard {
-            // 剪贴板为空时不展开面板，也不改动当前分类
-            guard !clipboard.items.isEmpty else { return }
             // 每次用快捷键打开都从「全部」分类开始，不沿用上次会话切到的分类
             clipboard.resetFilterSilently()
+            // 会话以当前列表为基准：之后仅当后台捕获到新条目（itemsRevision 变化）才同步进会话
+            seenClipboardRevision = clipboard.itemsRevision
+            // 剪贴板历史为空时也打开面板显示占位文案（与鼠标移入展开一致）；
+            // 捕获是后台异步完成的，刚复制就按快捷键时条目到达后会自动同步进当前会话
             let items = clipboard.visibleItems
             openSwitcherSession(
                 apps: [],
@@ -685,9 +711,9 @@ final class BarController {
             target: target,
             digitModifiers: digitModifiers
         )
-        // 默认选中第 1 个
-        applySelection(0)
+        // 默认选中第 1 个（列表为空时不高亮任何条目）
         let count = keyboardSession?.count ?? 0
+        applySelection(count > 0 ? 0 : nil)
         registerSwitcherTemporaryHotKeys(itemCount: count, modifiers: digitModifiers)
         if usesModifierRelease { startKeyboardReleaseTimer() }
         dbg("keyboard switcher open items=\(count) key=\(logKey) target=\(target) selected=0")
@@ -1073,7 +1099,18 @@ final class BarController {
 
     private func clipboardDidChange() {
         // 剪贴板模式下面板正开着：实时刷新列表（内容可能变高或变矮）
-        guard isExpanded, keyboardSession == nil, appSettings.topContent == .clipboard else { return }
+        guard isExpanded, appSettings.topContent == .clipboard else { return }
+        let revision = clipboard.itemsRevision
+        let hasNewItems = revision != seenClipboardRevision
+        seenClipboardRevision = revision
+
+        // 快捷键会话（⌥Tab）打开剪贴板时列表由会话接管：若期间后台捕获到新条目
+        // （例如刚复制就马上按快捷键，面板先打开、条目稍后到达），同步进会话并选中最新一条；
+        // 仅切换分类时 itemsRevision 不变，由 cycleClipboardCategory 自行刷新，这里不打断
+        if keyboardSession != nil {
+            if hasNewItems { syncOpenClipboardSessionItems() }
+            return
+        }
         hoveredIndex = nil
         content.setHoveredIndex(nil)
         rebuildFrames()
@@ -1083,6 +1120,26 @@ final class BarController {
         if !panel.frame.equalTo(expandedFrame) {
             animateFrame(to: expandedFrame, duration: 0.22, curve: .expand)
         }
+    }
+
+    /// 剪贴板快捷键会话期间后台捕获到新条目：把最新列表同步进会话并回到第 1 条
+    private func syncOpenClipboardSessionItems() {
+        guard let session = keyboardSession, session.target == .top, session.isClipboard else { return }
+        let items = clipboard.visibleItems
+        var updated = session
+        updated.clipboardItems = items
+        updated.selectedIndex = 0
+        keyboardSession = updated
+        hoveredIndex = nil
+        rebuildFrames()
+        content.updateClipboardItems(items, category: clipboard.filter)
+        content.applyContent(.clipboard)
+        applySelection(items.isEmpty ? nil : 0)
+        registerSwitcherTemporaryHotKeys(itemCount: items.count, modifiers: session.digitModifiers)
+        if !panel.frame.equalTo(expandedFrame) {
+            animateFrame(to: expandedFrame, duration: 0.22, curve: .expand)
+        }
+        dbg("clipboard session synced items=\(items.count)")
     }
 
     private func reloadAppsIfNeeded(force: Bool) {

@@ -98,10 +98,17 @@ final class ClipboardStore {
     }
     /// 历史变化回调（主线程）
     var onChange: (() -> Void)?
+    /// 条目变化计数（仅捕获到新内容并写入历史时增加；切换分类不增加），供界面区分「列表内容变了」与「只换了分类」
+    private(set) var itemsRevision = 0
 
     private let pasteboard = NSPasteboard.general
     private var lastChangeCount: Int
     private var timer: Timer?
+    /// 捕获队列：读取剪贴板载荷、解析 HTML/RTF、解码图片等都在后台串行执行，
+    /// 避免大段富文本（NSAttributedString 的 HTML 导入可阻塞主线程数秒）卡住主线程导致快捷键没有响应
+    private let captureQueue = DispatchQueue(label: "com.eyebar.clipboard.capture", qos: .userInitiated)
+    private var captureInFlight = false
+    private var capturePending = false
 
     /// 单个类型的数据上限，避免超大文件把内存撑爆
     private static let maxPayloadBytes = 64 * 1024 * 1024
@@ -121,7 +128,7 @@ final class ClipboardStore {
     init() {
         lastChangeCount = pasteboard.changeCount
         // 启动时先把当前剪贴板里的内容记为第一条，否则面板一开始是空的
-        capture()
+        scheduleCapture()
         start()
     }
 
@@ -148,22 +155,46 @@ final class ClipboardStore {
         let count = pasteboard.changeCount
         guard count != lastChangeCount else { return }
         lastChangeCount = count
-        capture()
+        scheduleCapture()
     }
 
-    private func capture() {
-        guard let first = pasteboard.pasteboardItems?.first else { return }
+    /// 发起一次后台捕获；同一时间只跑一个，期间又有新变化时标记 pending，当前捕获结束后补跑一次最新的
+    private func scheduleCapture() {
+        if captureInFlight {
+            capturePending = true
+            return
+        }
+        captureInFlight = true
+        captureQueue.async { [weak self] in
+            let item = autoreleasepool { self?.captureItem() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.captureInFlight = false
+                if let item { self.insert(item) }
+                if self.capturePending {
+                    self.capturePending = false
+                    self.scheduleCapture()
+                }
+            }
+        }
+    }
+
+    /// 后台线程：读取当前剪贴板第一条的全部载荷并解析成历史条目（不做任何界面/状态修改）
+    private func captureItem() -> ClipboardItem? {
+        guard let first = pasteboard.pasteboardItems?.first else { return nil }
 
         var payload: [(type: NSPasteboard.PasteboardType, data: Data)] = []
         for type in first.types {
             guard let data = first.data(forType: type), data.count <= Self.maxPayloadBytes else { continue }
             payload.append((type: type, data: data))
         }
-        guard !payload.isEmpty else { return }
+        guard !payload.isEmpty else { return nil }
 
-        guard let item = makeItem(from: payload) else { return }
+        return makeItem(from: payload)
+    }
 
-        // 按显示内容去重：列表里已有同样内容就移除旧记录、把这次复制放到最前面，不重复显示
+    /// 主线程：按显示内容去重：列表里已有同样内容就移除旧记录、把这次复制放到最前面，不重复显示
+    private func insert(_ item: ClipboardItem) {
         if let index = items.firstIndex(where: { $0.matchKey == item.matchKey }) {
             items.remove(at: index)
         }
@@ -172,6 +203,7 @@ final class ClipboardStore {
         if items.count > Self.maxItems {
             items.removeLast(items.count - Self.maxItems)
         }
+        itemsRevision += 1
         onChange?()
     }
 
@@ -193,21 +225,25 @@ final class ClipboardStore {
         }
 
         // 文本：去掉首尾空白（空格 / 换行 / 制表符），显示、字符数与写回剪贴板的内容都用裁剪后的文本
+        var hasBlankText = false
         if let text = plainText(from: payload, types: types) {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            let single = trimmed.replacingOccurrences(of: "\n", with: " ")
-                .replacingOccurrences(of: "\r", with: " ")
-            let storedPayload = trimmed == text ? payload : Self.trimmedPayload(payload, trimmed: trimmed)
-            return ClipboardItem(
-                kind: .text,
-                title: single,
-                meta: "\(trimmed.count) 字符",
-                createdAt: Date(),
-                thumbnail: nil,
-                payload: storedPayload,
-                matchKey: "text:\(single)"
-            )
+            if !trimmed.isEmpty {
+                let single = trimmed.replacingOccurrences(of: "\n", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                let storedPayload = trimmed == text ? payload : Self.trimmedPayload(payload, trimmed: trimmed)
+                return ClipboardItem(
+                    kind: .text,
+                    title: single,
+                    meta: "\(trimmed.count) 字符",
+                    createdAt: Date(),
+                    thumbnail: nil,
+                    payload: storedPayload,
+                    matchKey: "text:\(single)"
+                )
+            }
+            // 纯空白文本不单独记录；但有的应用会同时附带图片（空白文本 + 图片数据），继续往下按图片识别
+            hasBlankText = true
         }
 
         // 图片
@@ -225,6 +261,9 @@ final class ClipboardStore {
                 matchKey: Self.imageMatchKey(of: image, pixelSize: size)
             )
         }
+
+        // 只有空白文本、没有可识别的图片时不记录
+        if hasBlankText { return nil }
 
         // 其他无法预览的类型
         let name = types.first?.rawValue ?? "未知类型"
@@ -287,10 +326,13 @@ final class ClipboardStore {
 
     /// 把某条历史写回系统剪贴板；不会因此新增一条历史
     func write(_ item: ClipboardItem) {
-        pasteboard.clearContents()
+        // 用 NSPasteboardItem + writeObjects 一次性整体写入（会替换原有内容）：
+        // 多类型条目不会出现“已清空但还没写完”的中间状态，后台捕获即使同时读取也只会读到完整内容（旧内容或新内容）
+        let pbItem = NSPasteboardItem()
         for entry in item.payload {
-            pasteboard.setData(entry.data, forType: entry.type)
+            pbItem.setData(entry.data, forType: entry.type)
         }
+        pasteboard.writeObjects([pbItem])
         lastChangeCount = pasteboard.changeCount
     }
 
