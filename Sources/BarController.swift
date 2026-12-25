@@ -75,10 +75,16 @@ final class BarController {
     private var hoverDigitHotKeyIDs: [UInt32] = []
     /// 已经触发动作、但对应按键还没松开的临时热键（数字键 / ESC）：保持注册直到收到抬起事件，
     /// 避免在 Carbon 热键回调里同步注销后，按键（按下 / 连发 / 抬起）漏给前台应用（如在聊天框里打出数字）
-    private var lingeringHotKeyDeadlines: [UInt32: CFTimeInterval] = [:]
+    private struct LingeringHotKey {
+        let keyCode: UInt32
+        var deadline: CFTimeInterval
+    }
+    private var lingeringHotKeys: [UInt32: LingeringHotKey] = [:]
     private var lingeringHotKeyTimer: Timer?
-    /// 收不到抬起事件（例如焦点变化 / 系统吞掉）时的兜底等待时间
+    /// 收不到抬起事件（例如焦点变化 / 系统吞掉）时的兜底检查间隔；到期仍按住实体键会继续续期
     private static let lingeringHotKeyTimeout: CFTimeInterval = 1.5
+    /// 剪贴板选中后延迟粘贴的代际：再次选择条目 / 切换应用时自增，旧的重试链随之作废
+    private var clipboardPasteGeneration = 0
     private var debugHoldKeyboardSession = false
     private static let digitKeyCodes: [UInt32] = [0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19]
 
@@ -919,7 +925,7 @@ final class BarController {
                 }
                 guard pressed else { return }
                 if let hotKeyID = registeredID {
-                    self.holdTemporaryHotKeyUntilRelease(hotKeyID)
+                    self.holdTemporaryHotKeyUntilRelease(hotKeyID, keyCode: keyCode)
                 }
                 action()
             }
@@ -929,22 +935,25 @@ final class BarController {
     }
 
     private func isLingeringHotKey(_ id: UInt32) -> Bool {
-        lingeringHotKeyDeadlines[id] != nil
+        lingeringHotKeys[id] != nil
     }
 
     /// 标记为「等待按键抬起」：从待注销列表移出，保留 HotKeyManager 里的注册
-    private func holdTemporaryHotKeyUntilRelease(_ id: UInt32) {
+    private func holdTemporaryHotKeyUntilRelease(_ id: UInt32, keyCode: UInt32) {
         temporaryHotKeyIDs.removeAll { $0 == id }
         hoverDigitHotKeyIDs.removeAll { $0 == id }
-        lingeringHotKeyDeadlines[id] = CACurrentMediaTime() + Self.lingeringHotKeyTimeout
+        lingeringHotKeys[id] = LingeringHotKey(
+            keyCode: keyCode,
+            deadline: CACurrentMediaTime() + Self.lingeringHotKeyTimeout
+        )
         startLingeringHotKeyTimerIfNeeded()
-        dbg("temp hotkey hold until release id=\(id)")
+        dbg("temp hotkey hold until release id=\(id) keyCode=\(keyCode)")
     }
 
     /// 收到按键抬起：等这次抬起事件分发完（下一轮主循环）再注销该临时热键，
     /// 保证抬起事件同样被 Carbon 热键吞掉，不会漏给前台应用
     private func releaseLingeringHotKey(_ id: UInt32) {
-        guard lingeringHotKeyDeadlines.removeValue(forKey: id) != nil else { return }
+        guard lingeringHotKeys.removeValue(forKey: id) != nil else { return }
         DispatchQueue.main.async {
             HotKeyManager.shared.unregisterTemporary(id)
         }
@@ -954,8 +963,16 @@ final class BarController {
 
     /// 按键连发（长按）时刷新超时截止时间
     private func refreshLingeringHotKey(_ id: UInt32) {
-        guard lingeringHotKeyDeadlines[id] != nil else { return }
-        lingeringHotKeyDeadlines[id] = CACurrentMediaTime() + Self.lingeringHotKeyTimeout
+        guard lingeringHotKeys[id] != nil else { return }
+        lingeringHotKeys[id]?.deadline = CACurrentMediaTime() + Self.lingeringHotKeyTimeout
+    }
+
+    /// 直接读取物理按键状态：Carbon 热键按下只派发一次，不能指望连发事件续期；
+    /// 到期时若按键仍实际按着，必须继续保有热键，否则随后松手前的自动连发会漏给前台应用
+    private static func isKeyPhysicallyDown(_ keyCode: UInt32) -> Bool {
+        let key = CGKeyCode(keyCode)
+        return CGEventSource.keyState(.hidSystemState, key: key)
+            || CGEventSource.keyState(.combinedSessionState, key: key)
     }
 
     private func startLingeringHotKeyTimerIfNeeded() {
@@ -969,32 +986,50 @@ final class BarController {
     }
 
     private func stopLingeringHotKeyTimerIfIdle() {
-        guard lingeringHotKeyDeadlines.isEmpty else { return }
+        guard lingeringHotKeys.isEmpty else { return }
         lingeringHotKeyTimer?.invalidate()
         lingeringHotKeyTimer = nil
     }
 
     private func pruneExpiredLingeringHotKeys() {
         let now = CACurrentMediaTime()
-        let expired = lingeringHotKeyDeadlines.filter { $0.value <= now }.map(\.key)
-        for id in expired {
-            lingeringHotKeyDeadlines.removeValue(forKey: id)
+        let expired = lingeringHotKeys.filter { $0.value.deadline <= now }
+        for (id, entry) in expired {
+            if Self.isKeyPhysicallyDown(entry.keyCode) {
+                lingeringHotKeys[id]?.deadline = now + Self.lingeringHotKeyTimeout
+                dbg("temp hotkey still held, extend id=\(id) keyCode=\(entry.keyCode)")
+                continue
+            }
+            lingeringHotKeys.removeValue(forKey: id)
             HotKeyManager.shared.unregisterTemporary(id)
             dbg("temp hotkey lingering expired id=\(id)")
         }
         stopLingeringHotKeyTimerIfIdle()
     }
 
-    /// 强制注销所有仍在等待抬起的临时热键（新会话需要重新注册同一批按键时调用）
+    /// 注销所有已松开但仍等待抬起的临时热键（新会话需要重新注册同一批按键时调用）；
+    /// 仍被物理按住的键不能注销，保留注册并续期，由定时器在松开后清理
     private func forceReleaseLingeringHotKeys() {
-        guard !lingeringHotKeyDeadlines.isEmpty else { return }
-        for id in Array(lingeringHotKeyDeadlines.keys) {
+        guard !lingeringHotKeys.isEmpty else { return }
+        let now = CACurrentMediaTime()
+        var skipped = 0
+        for (id, entry) in Array(lingeringHotKeys) {
+            if Self.isKeyPhysicallyDown(entry.keyCode) {
+                lingeringHotKeys[id]?.deadline = now + Self.lingeringHotKeyTimeout
+                skipped += 1
+                continue
+            }
+            lingeringHotKeys.removeValue(forKey: id)
             HotKeyManager.shared.unregisterTemporary(id)
         }
-        lingeringHotKeyDeadlines.removeAll()
-        lingeringHotKeyTimer?.invalidate()
-        lingeringHotKeyTimer = nil
-        dbg("temp hotkeys force released")
+        if skipped > 0 {
+            startLingeringHotKeyTimerIfNeeded()
+            dbg("temp hotkeys force release skipped held=\(skipped)")
+        } else {
+            lingeringHotKeyTimer?.invalidate()
+            lingeringHotKeyTimer = nil
+            dbg("temp hotkeys force released")
+        }
     }
 
     // MARK: - 鼠标悬停展开时的数字键切换
@@ -1176,6 +1211,8 @@ final class BarController {
     }
 
     private func select(_ app: AppListProvider.RunningApp, target: SwitcherTarget = .top) {
+        // 取消尚未发出的剪贴板自动粘贴，避免切换应用后旧粘贴落到新前台应用
+        clipboardPasteGeneration += 1
         endKeyboardSession()
         AppActivator.activate(app.runningApp)
         if target == .top {
@@ -1190,19 +1227,27 @@ final class BarController {
         clipboard.write(item)
         suppressUntilMouseExit = true
         collapse()
+        // 每次选中开启新的粘贴代际：上一次尚未执行的重试链随之失效，避免连续选择时重复粘贴
+        clipboardPasteGeneration += 1
+        let generation = clipboardPasteGeneration
         // 等面板收起动画结束后再发按键；浮框不激活应用，焦点始终留在原应用上
-        scheduleClipboardPaste(after: 0.24)
+        scheduleClipboardPaste(after: 0.24, attempt: 0, generation: generation)
     }
 
     /// 延迟发送模拟 ⌘V：若此时仍按着 ⌥ / ⌃ / ⇧（例如刚用 ⌥数字 选中条目还没松手），
-    /// 先等修饰键松开再粘贴，避免前台应用把 ⌥⌘V 当成别的快捷键或忽略粘贴；最多等待约 0.8 秒
-    private func scheduleClipboardPaste(after delay: TimeInterval, attempt: Int = 0) {
+    /// 先等修饰键松开再粘贴，避免前台应用把 ⌥⌘V 当成别的快捷键或忽略粘贴；
+    /// 最多等待约 0.8 秒，超时仍按着修饰键则放弃本次自动粘贴（条目已写回剪贴板，可手动粘贴）
+    private func scheduleClipboardPaste(after delay: TimeInterval, attempt: Int, generation: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
+            guard let self, self.clipboardPasteGeneration == generation else { return }
             let blocking: CGEventFlags = [.maskAlternate, .maskControl, .maskShift]
             let flags = CGEventSource.flagsState(.combinedSessionState)
-            if !flags.intersection(blocking).isEmpty, attempt < 8 {
-                self.scheduleClipboardPaste(after: 0.08, attempt: attempt + 1)
+            if !flags.intersection(blocking).isEmpty {
+                if attempt < 8 {
+                    self.scheduleClipboardPaste(after: 0.08, attempt: attempt + 1, generation: generation)
+                } else {
+                    self.dbg("clipboard paste aborted: modifiers still held")
+                }
                 return
             }
             let pasted = ClipboardPaster.paste()

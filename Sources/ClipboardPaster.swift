@@ -14,7 +14,7 @@ enum ClipboardPaster {
         // 微信等自定义输入控件也能稳定响应；抑制间隔内允许本地鼠标与系统事件通过
         let source = CGEventSource(stateID: .combinedSessionState)
         source?.setLocalEventsFilterDuringSuppressionState(
-            [.permitLocalMouseEvents, .permitSystemDefinedEvents],
+            [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents],
             state: .eventSuppressionStateSuppressionInterval
         )
         let vKeyCode: CGKeyCode = 0x09
@@ -25,9 +25,11 @@ enum ClipboardPaster {
         down.flags = .maskCommand
         up.flags = .maskCommand
         down.post(tap: .cghidEventTap)
-        // 按下与抬起之间留一点间隔：部分应用（如微信输入框）会忽略同一时刻到达的按键对
-        Thread.sleep(forTimeInterval: 0.015)
-        up.post(tap: .cghidEventTap)
+        // 按下与抬起之间留一点间隔：部分应用（如微信输入框）会忽略同一时刻到达的按键对；
+        // 异步发送抬起，避免在主线程 sleep 阻塞
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+            up.post(tap: .cghidEventTap)
+        }
         return true
     }
 }
