@@ -327,6 +327,12 @@ final class HotKeyManager {
         return tempCombos.contains { $0.value == combo }
     }
 
+    /// 查询临时热键对应的组合（会话结束时用于检查物理按键是否仍按住）
+    func temporaryHotKeyInfo(for id: UInt32) -> (keyCode: UInt32, modifiers: UInt32)? {
+        guard let combo = tempCombos[id] else { return nil }
+        return (combo.keyCode, combo.modifiers)
+    }
+
     /// 下一轮主循环再注销临时热键：让 Carbon 先分发完当前抬起事件。
     /// 若期间该 ID 被重新注册/复用（版本已变化），跳过这次过期注销，避免误伤新会话的热键
     func unregisterTemporaryDeferred(_ id: UInt32) {
