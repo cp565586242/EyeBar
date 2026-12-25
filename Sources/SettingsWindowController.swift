@@ -413,7 +413,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         ))
 
         stack.addArrangedSubview(makeHint(
-            "辅助功能：接管 ⌘Tab 必需，未授权时只能用 ⌥Tab。屏幕录制：展开面板时显示每个应用的窗口预览图，应用图标居中叠放在预览图上；未授权时卡片里只有应用图标。两项权限在系统设置里开启后，点“重新检查”即可生效（屏幕录制需重启 EyeBar）。"
+            "辅助功能：接管 ⌘Tab 与选中剪贴板条目后模拟 ⌘V 粘贴必需；未授权时只能用 ⌥Tab，选中剪贴板条目也只写回剪贴板、不会自动粘贴。屏幕录制：展开面板时显示每个应用的窗口预览图，应用图标居中叠放在预览图上；未授权时卡片里只有应用图标。两项权限在系统设置里开启后，点“重新检查”即可生效（屏幕录制需重启 EyeBar）。"
         ))
     }
 
