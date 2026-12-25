@@ -81,6 +81,10 @@ final class BarController {
     }
     private var lingeringHotKeys: [UInt32: LingeringHotKey] = [:]
     private var lingeringHotKeyTimer: Timer?
+    /// 带修饰键的数字热键触发后，额外注册同键无修饰的「吞键」临时热键：
+    /// 用户先松开修饰键、数字仍按住时，后续自动连发会变成普通数字，由它继续吞掉
+    private var digitSwallowCompanions: [UInt32: UInt32] = [:]  // 主热键 ID -> 吞键辅助 ID
+    private var digitSwallowMainIDs: [UInt32: UInt32] = [:]     // 吞键辅助 ID -> 主热键 ID
     /// 收不到抬起事件（例如焦点变化 / 系统吞掉）时的兜底检查间隔；到期仍按住实体键会继续续期
     private static let lingeringHotKeyTimeout: CFTimeInterval = 1.5
     /// 剪贴板选中后延迟粘贴的代际：再次选择条目 / 切换应用时自增，旧的重试链随之作废
@@ -894,7 +898,7 @@ final class BarController {
 
     private func unregisterSwitcherTemporaryHotKeys() {
         for id in temporaryHotKeyIDs {
-            HotKeyManager.shared.unregisterTemporary(id)
+            unregisterTemporaryWithCompanion(id, deferred: false)
         }
         temporaryHotKeyIDs.removeAll()
     }
@@ -923,14 +927,39 @@ final class BarController {
                     }
                     return
                 }
-                guard pressed else { return }
+                guard pressed else {
+                    // 该 ID 若曾被旧会话当作主热键并带有无修饰吞键辅助，新会话接管后旧辅助不再需要；
+                    // 松开时顺手清理，避免残留在新会话之外
+                    if let hotKeyID = registeredID {
+                        self.removeDigitSwallowCompanion(for: hotKeyID, deferred: true)
+                    }
+                    return
+                }
                 if let hotKeyID = registeredID {
-                    self.holdTemporaryHotKeyUntilRelease(hotKeyID, keyCode: keyCode)
+                    self.holdTemporaryHotKeyUntilRelease(
+                        hotKeyID,
+                        keyCode: keyCode,
+                        modifiers: modifiers
+                    )
                 }
                 action()
             }
         )
         registeredID = id
+        if let id {
+            // 这个 ID 若是旧主热键留下的无修饰吞键辅助，现在被提升为新主热键：解除旧映射
+            if let oldMainID = digitSwallowMainIDs.removeValue(forKey: id) {
+                if digitSwallowCompanions[oldMainID] == id {
+                    digitSwallowCompanions.removeValue(forKey: oldMainID)
+                }
+            }
+        }
+        if let id, lingeringHotKeys.removeValue(forKey: id) != nil {
+            // HotKeyManager 复用了上一轮仍按住的临时热键并替换了 handler：
+            // 把该 ID 的控制权交给新会话，清掉旧的延迟注销状态，后续抬起事件由新 handler 忽略
+            stopLingeringHotKeyTimerIfIdle()
+            dbg("temp hotkey reused from lingering id=\(id) keyCode=\(keyCode)")
+        }
         return id
     }
 
@@ -939,7 +968,7 @@ final class BarController {
     }
 
     /// 标记为「等待按键抬起」：从待注销列表移出，保留 HotKeyManager 里的注册
-    private func holdTemporaryHotKeyUntilRelease(_ id: UInt32, keyCode: UInt32) {
+    private func holdTemporaryHotKeyUntilRelease(_ id: UInt32, keyCode: UInt32, modifiers: UInt32) {
         temporaryHotKeyIDs.removeAll { $0 == id }
         hoverDigitHotKeyIDs.removeAll { $0 == id }
         lingeringHotKeys[id] = LingeringHotKey(
@@ -947,16 +976,74 @@ final class BarController {
             deadline: CACurrentMediaTime() + Self.lingeringHotKeyTimeout
         )
         startLingeringHotKeyTimerIfNeeded()
+        registerDigitSwallowCompanionIfNeeded(for: id, keyCode: keyCode, modifiers: modifiers)
         dbg("temp hotkey hold until release id=\(id) keyCode=\(keyCode)")
+    }
+
+    /// 带修饰键的数字热键（如 ⌥1）触发后，附注册一个同键无修饰的吞键热键：
+    /// 如果用户先松开 ⌥ 再松开 1，期间的普通数字连发会被它吞掉，不会漏进前台输入框
+    private func registerDigitSwallowCompanionIfNeeded(for mainID: UInt32, keyCode: UInt32, modifiers: UInt32) {
+        guard modifiers != 0, Self.digitKeyCodes.contains(keyCode) else { return }
+        guard digitSwallowCompanions[mainID] == nil else { return }
+        // 同键无修饰的临时热键已存在（例如上一轮悬停数字仍按住）：它已经在吞这个键，不重复注册
+        guard !HotKeyManager.shared.hasTemporary(keyCode: keyCode, modifiers: 0) else { return }
+        var companionID: UInt32?
+        let id = HotKeyManager.shared.registerTemporary(
+            keyCode: keyCode,
+            modifiers: 0,
+            handler: { [weak self] pressed in
+                guard let self, let companionID else { return }
+                guard !pressed else { return }  // 只吞键，不执行任何动作
+                self.digitSwallowCompanionReleased(companionID)
+            }
+        )
+        companionID = id
+        guard let id else { return }
+        digitSwallowCompanions[mainID] = id
+        digitSwallowMainIDs[id] = mainID
+        dbg("digit swallow companion registered main=\(mainID) companion=\(id) keyCode=\(keyCode)")
+    }
+
+    /// 解除主热键与吞键辅助的映射；按需注销辅助热键
+    private func removeDigitSwallowCompanion(for mainID: UInt32, deferred: Bool) {
+        guard let companionID = digitSwallowCompanions.removeValue(forKey: mainID) else { return }
+        digitSwallowMainIDs.removeValue(forKey: companionID)
+        if deferred {
+            HotKeyManager.shared.unregisterTemporaryDeferred(companionID)
+        } else {
+            HotKeyManager.shared.unregisterTemporary(companionID)
+        }
+        dbg("digit swallow companion removed main=\(mainID) companion=\(companionID)")
+    }
+
+    /// 吞键辅助收到抬起：说明用户已松开这个数字，清理辅助；若主热键仍在 lingering，一并释放
+    private func digitSwallowCompanionReleased(_ companionID: UInt32) {
+        guard let mainID = digitSwallowMainIDs.removeValue(forKey: companionID) else { return }
+        if digitSwallowCompanions[mainID] == companionID {
+            digitSwallowCompanions.removeValue(forKey: mainID)
+        }
+        HotKeyManager.shared.unregisterTemporaryDeferred(companionID)
+        dbg("digit swallow companion released companion=\(companionID) main=\(mainID)")
+        if lingeringHotKeys[mainID] != nil {
+            releaseLingeringHotKey(mainID)
+        }
+    }
+
+    /// 统一注销一个临时热键及其吞键辅助
+    private func unregisterTemporaryWithCompanion(_ id: UInt32, deferred: Bool) {
+        removeDigitSwallowCompanion(for: id, deferred: deferred)
+        if deferred {
+            HotKeyManager.shared.unregisterTemporaryDeferred(id)
+        } else {
+            HotKeyManager.shared.unregisterTemporary(id)
+        }
     }
 
     /// 收到按键抬起：等这次抬起事件分发完（下一轮主循环）再注销该临时热键，
     /// 保证抬起事件同样被 Carbon 热键吞掉，不会漏给前台应用
     private func releaseLingeringHotKey(_ id: UInt32) {
         guard lingeringHotKeys.removeValue(forKey: id) != nil else { return }
-        DispatchQueue.main.async {
-            HotKeyManager.shared.unregisterTemporary(id)
-        }
+        unregisterTemporaryWithCompanion(id, deferred: true)
         stopLingeringHotKeyTimerIfIdle()
         dbg("temp hotkey released id=\(id)")
     }
@@ -1001,7 +1088,7 @@ final class BarController {
                 continue
             }
             lingeringHotKeys.removeValue(forKey: id)
-            HotKeyManager.shared.unregisterTemporary(id)
+            unregisterTemporaryWithCompanion(id, deferred: false)
             dbg("temp hotkey lingering expired id=\(id)")
         }
         stopLingeringHotKeyTimerIfIdle()
@@ -1020,7 +1107,7 @@ final class BarController {
                 continue
             }
             lingeringHotKeys.removeValue(forKey: id)
-            HotKeyManager.shared.unregisterTemporary(id)
+            unregisterTemporaryWithCompanion(id, deferred: false)
         }
         if skipped > 0 {
             startLingeringHotKeyTimerIfNeeded()
@@ -1057,7 +1144,7 @@ final class BarController {
     private func unregisterHoverDigitHotKeys() {
         guard !hoverDigitHotKeyIDs.isEmpty else { return }
         for id in hoverDigitHotKeyIDs {
-            HotKeyManager.shared.unregisterTemporary(id)
+            unregisterTemporaryWithCompanion(id, deferred: false)
         }
         hoverDigitHotKeyIDs.removeAll()
         dbg("hover digit hotkeys unregistered")

@@ -211,6 +211,15 @@ final class HotKeyManager {
     private var refs: [UInt32: EventHotKeyRef] = [:]
     private var actionIDs: [HotKeyAction: UInt32] = [:]
     private var tempRefs: [UInt32: EventHotKeyRef] = [:]
+    /// 临时热键的组合与版本：同一组合（例如上一轮仍按住、尚未注销的数字键）再次注册时复用已有 ID，
+    /// 只替换 handler，避免 Carbon 对重复组合返回 eventHotKeyExistsErr；版本用于丢弃过期的延迟注销
+    private struct TempCombo: Equatable {
+        let keyCode: UInt32
+        let modifiers: UInt32
+    }
+    private var tempCombos: [UInt32: TempCombo] = [:]
+    private var tempVersions: [UInt32: UInt64] = [:]
+    private var nextTempVersion: UInt64 = 1
     private var lastHandlers: [HotKeyAction: (Bool) -> Void] = [:]
     private var eventHandlerRef: EventHandlerRef?
     private var nextID: UInt32 = 1
@@ -268,12 +277,22 @@ final class HotKeyManager {
         handlers.removeValue(forKey: id)
     }
 
-    /// 注册临时全局热键（仅应用切换面板打开期间使用，如 ⌥数字 / ESC）
+    /// 注册临时全局热键（仅应用切换面板打开期间使用，如 ⌥数字 / ESC）。
+    /// 若同一 keyCode + modifiers 已存在临时注册（上一轮触发的键还按着未注销），复用该 ID 并替换 handler。
     @discardableResult
     func registerTemporary(keyCode: UInt32, modifiers: UInt32, handler: @escaping (Bool) -> Void) -> UInt32? {
         if !installed {
             installEventHandler()
             installed = true
+        }
+        let combo = TempCombo(keyCode: keyCode, modifiers: modifiers)
+        if let existingID = tempCombos.first(where: { $0.value == combo })?.key,
+           tempRefs[existingID] != nil {
+            handlers[existingID] = handler
+            tempVersions[existingID] = nextTempVersion
+            nextTempVersion += 1
+            debugLog("temp hotkey reused keyCode=\(keyCode) modifiers=\(modifiers) id=\(existingID)")
+            return existingID
         }
         let id = nextID
         nextID += 1
@@ -287,14 +306,35 @@ final class HotKeyManager {
         }
         handlers[id] = handler
         tempRefs[id] = ref
+        tempCombos[id] = combo
+        tempVersions[id] = nextTempVersion
+        nextTempVersion += 1
         debugLog("temp hotkey registered keyCode=\(keyCode) modifiers=\(modifiers) id=\(id)")
         return id
     }
 
     func unregisterTemporary(_ id: UInt32) {
+        tempCombos.removeValue(forKey: id)
+        tempVersions.removeValue(forKey: id)
         if let ref = tempRefs.removeValue(forKey: id) { UnregisterEventHotKey(ref) }
         handlers.removeValue(forKey: id)
         debugLog("temp hotkey unregistered id=\(id)")
+    }
+
+    /// 该 keyCode + modifiers 是否已有临时注册（用于判断无修饰数字吞键辅助是否已存在，避免替换别人的 handler）
+    func hasTemporary(keyCode: UInt32, modifiers: UInt32) -> Bool {
+        let combo = TempCombo(keyCode: keyCode, modifiers: modifiers)
+        return tempCombos.contains { $0.value == combo }
+    }
+
+    /// 下一轮主循环再注销临时热键：让 Carbon 先分发完当前抬起事件。
+    /// 若期间该 ID 被重新注册/复用（版本已变化），跳过这次过期注销，避免误伤新会话的热键
+    func unregisterTemporaryDeferred(_ id: UInt32) {
+        guard let version = tempVersions[id] else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.tempVersions[id] == version else { return }
+            self.unregisterTemporary(id)
+        }
     }
 
     /// 配置变化后按最新配置全部重新注册
