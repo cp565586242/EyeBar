@@ -719,22 +719,30 @@ final class BarController {
         }
 
         let sessionApps = target == .center ? apps : newApps
+        let count = clipboardItems?.count ?? sessionApps.count
+        // ⌘Tab 接管面板默认选中第 2 个应用：第 1 个通常是当前前台应用，与系统 ⌘Tab 一致，
+        // 按下后直接松开即可切回上一个应用；顶部浮框的快捷键面板仍从第 1 个开始
+        let initialIndex: Int
+        if target == .center, clipboardItems == nil, count > 1 {
+            initialIndex = 1
+        } else {
+            initialIndex = 0
+        }
         keyboardSession = KeyboardSession(
             apps: sessionApps,
             clipboardItems: clipboardItems,
-            selectedIndex: 0,
+            selectedIndex: initialIndex,
             requiredFlags: requiredFlags,
             usesModifierRelease: usesModifierRelease,
             startedAt: CACurrentMediaTime(),
             target: target,
             digitModifiers: digitModifiers
         )
-        // 默认选中第 1 个（列表为空时不高亮任何条目）
-        let count = keyboardSession?.count ?? 0
-        applySelection(count > 0 ? 0 : nil)
+        // 默认选中第 1 个（⌘Tab 面板为第 2 个；列表为空时不高亮任何条目）
+        applySelection(count > 0 ? initialIndex : nil)
         registerSwitcherTemporaryHotKeys(itemCount: count, modifiers: digitModifiers)
         if usesModifierRelease { startKeyboardReleaseTimer() }
-        dbg("keyboard switcher open items=\(count) key=\(logKey) target=\(target) selected=0")
+        dbg("keyboard switcher open items=\(count) key=\(logKey) target=\(target) selected=\(count > 0 ? initialIndex : -1)")
     }
 
     /// 统一更新高亮（按当前会话所在面板路由）；updateSession 为 true 时同步键盘会话的选择下标
